@@ -358,40 +358,6 @@ def revise_listing_description(item_id, description, previous):
     except Exception:
         return {'accepted':True,'verified':False,'message':'eBay accepted revision but readback failed; reopen before retrying'}
     return {'accepted':True,'verified':detail.get('description')==description,'detail':detail}
-# Modern API migration: read-only capability probe, not a production cutover.
-def modern_graphql(query, variables=None):
-    req=urllib.request.Request('https://graphqlapi.ebay.com/graphql',data=json.dumps({'query':query,'variables':variables or {}}).encode('utf-8'),headers={'Authorization':'Bearer '+seller_oauth.access_token(),'Content-Type':'application/json','Accept':'application/json','X-EBAY-C-MARKETPLACE-ID':'EBAY_GB'},method='POST')
-    try:
-        with urllib.request.urlopen(req,timeout=45) as res: payload=json.loads(res.read())
-    except urllib.error.HTTPError as exc:
-        detail=exc.read(16000).decode('utf-8',errors='replace')
-        raise ValueError('GraphQL HTTP '+str(exc.code)+': '+detail) from None
-    if payload.get('errors'):
-        raise ValueError('GraphQL probe rejected: '+json.dumps(payload['errors']))
-    if not isinstance(payload.get('data'),dict): raise ValueError('GraphQL response missing data')
-    return payload['data']
-
-def modern_listing_probe(item_id):
-    query = """query { sellerListings(input: {listings: [{listingId: %s}]}) {
-      __typename ... on ListingsSuccess { listings { __typename ... on ListingSuccess { __typename } } }
-    } }""" % json.dumps(item_id)
-    result=modern_graphql(query).get('sellerListings') or {}
-    entries=result.get('listings') or []
-    if result.get('__typename')!='ListingsSuccess' or len(entries)!=1 or entries[0].get('__typename')!='ListingSuccess':
-        raise ValueError('GraphQL listing response: '+json.dumps(result))
-    return {'verified':True,'listingId':item_id,'responseType':'ListingSuccess','idReadbackVerified':False,'readOnly':True}
-
-def modern_schema():
-    # Read-only discovery, no listing mutations. Inspect exact deployed input and output contracts.
-    query="""query { __schema {
-      queryType { name fields { name args { name type { kind name ofType { kind name ofType { kind name } } } } type { kind name } } }
-      mutationType { name fields { name args { name type { kind name ofType { kind name ofType { kind name } } } } type { kind name } } }
-      types { kind name possibleTypes { name } fields { name type { kind name ofType { kind name ofType { kind name } } } } inputFields { name type { kind name ofType { kind name ofType { kind name } } } } enumValues { name } }
-    } }"""
-    data=modern_graphql(query)
-    if not data.get('__schema'): raise ValueError('GraphQL schema discovery unavailable')
-    return data
-
 @route('/existing-listings/<action>',method='POST')
 def existing_listings(action):
     response.content_type='application/json'
@@ -399,13 +365,6 @@ def existing_listings(action):
     if request.headers.get('Origin') not in ('http://localhost:8001','http://127.0.0.1:8001'):
         response.status=403; return json.dumps({'error':'Local dashboard origin required'})
     try:
-        if action=='modern_schema':
-            return json.dumps(modern_schema())
-        if action=='modern_probe':
-            p=json.load(request.body)
-            item_id=str(p.get('id',''))
-            if not re.fullmatch(r'[0-9]{9,15}',item_id): raise ValueError('Invalid listing ID')
-            return json.dumps(modern_listing_probe(item_id))
         if action=='revise_description':
             p=json.load(request.body)
             item_id=str(p.get('id',''))
