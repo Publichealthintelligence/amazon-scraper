@@ -291,6 +291,89 @@ except Exception:
     print('Startup database backup failed; use manual backup in Settings.')
 
 
+
+# One-time REST conversion of existing active listings. No create/publish/withdraw calls.
+migration_lock=threading.Lock()
+@route('/inventory-migration/<action>',method='POST')
+def inventory_migration(action):
+    response.content_type='application/json'
+    response.set_header('Cache-Control','no-store')
+    if request.headers.get('Origin') not in ('http://localhost:8001','http://127.0.0.1:8001'):
+        response.status=403
+        return json.dumps({'error':'Local dashboard origin required'})
+    try:
+        p=request.json or {}
+        with db_connect() as db:
+            exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ebay_listing_snapshot'").fetchone()
+            row=db.execute('SELECT payload,updated FROM ebay_listing_snapshot WHERE id=1').fetchone() if exists else None
+        saved=json.loads(row[0]) if row else []
+        if action=='candidates':
+            return json.dumps({'ids':[{'id':str(x['id']),'sku':x.get('sku'),'title':x.get('title'),'site':x.get('site'),'variations':x.get('variations')} for x in saved if x.get('id')], 'updated':row[1] if row else None})
+        if action!='migrate' or p.get('confirmed') is not True:
+            raise ValueError('Explicit migration confirmation required')
+        ids=p.get('ids')
+        if not isinstance(ids,list) or not 1<=len(ids)<=5 or any(not isinstance(x,str) or not re.fullmatch(r'[0-9]{9,15}',x) for x in ids) or len(set(ids))!=len(ids):
+            raise ValueError('Select one to five distinct numeric listing IDs')
+        if not migration_lock.acquire(blocking=False):
+            raise ValueError('Migration already running')
+        try:
+            # Fresh REST inventory scan prevents re-migrating already managed listings.
+            known={}
+            offset=0
+            while True:
+                page=seller_operations.api('GET','/inventory/v1/inventory_item',params={'limit':50,'offset':offset})
+                items=page.get('inventoryItems',[])
+                for item in items:
+                    pos=0
+                    while True:
+                        try:
+                            offers=seller_operations.api('GET','/inventory/v1/offer',params={'sku':item['sku'],'limit':50,'offset':pos})
+                        except urllib.error.HTTPError as exc:
+                            if exc.code==404: break
+                            raise
+                        batch=offers.get('offers',[])
+                        for offer in batch:
+                            lid=str((offer.get('listing') or {}).get('listingId') or '')
+                            if lid in ids:
+                                known.setdefault(lid,[]).append(offer)
+                        pos+=len(batch)
+                        if not batch or (not offers.get('next') and pos>=offers.get('total',0)): break
+                offset+=len(items)
+                if not items or (not page.get('next') and offset>=page.get('total',0)): break
+            results=[{'id':lid,'status':'already_managed','offers':known[lid]} for lid in ids if lid in known]
+            pending=[lid for lid in ids if lid not in known]
+            if pending:
+                raw=seller_operations.api('POST','/inventory/v1/bulk_migrate_listing',{'requests':[{'listingId':lid} for lid in pending]})
+                for lid in pending:
+                    matches=[v for v in raw.get('responses',[]) if str(v.get('listingId',''))==lid]
+                    if len(matches)!=1:
+                        results.append({'id':lid,'status':'uncertain','message':'No unique response for listing ID; refresh inventory before retrying','raw':raw})
+                        continue
+                    result=matches[0]
+                    entry={'id':lid,'status':'rejected','response':result}
+                    if 200<=int(result.get('statusCode',0))<300:
+                        entry['status']='accepted_unverified'
+                        try:
+                            pairs=result.get('inventoryItems',[])
+                            verified=[]
+                            for pair in pairs:
+                                offer=seller_operations.api('GET','/inventory/v1/offer/'+seller_operations.ident(pair['offerId']))
+                                item=seller_operations.api('GET','/inventory/v1/inventory_item/'+seller_operations.ident(pair['sku']))
+                                if str((offer.get('listing') or {}).get('listingId'))!=lid or offer.get('status')!='PUBLISHED' or offer.get('marketplaceId')!='EBAY_GB' or offer.get('sku')!=pair['sku'] or item.get('sku')!=pair['sku']:
+                                    raise ValueError('Readback did not match UK published listing')
+                                verified.append({'offer':offer,'item':item})
+                            if not verified: raise ValueError('No inventory pairs returned')
+                            entry.update(status='verified',verified=verified)
+                        except Exception as exc:
+                            entry['message']='Migration accepted; readback incomplete: '+str(exc)
+                    results.append(entry)
+            return json.dumps({'results':results})
+        finally:
+            migration_lock.release()
+    except Exception as exc:
+        response.status=400
+        return json.dumps({'error':str(exc)+'; if a migration request was submitted, refresh inventory before retrying'})
+
 if __name__=='__main__':
     server=wsgi.Server(('127.0.0.1',8001),default_app(),numthreads=8)
     threading.Timer(2,lambda:webbrowser.open('http://127.0.0.1:8001/manager')).start()
