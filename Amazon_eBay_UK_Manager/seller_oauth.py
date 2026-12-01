@@ -5,7 +5,7 @@ LOCK=threading.RLock()
 pending={}
 tokens={}
 callback_status={'state':'idle'}
-SCOPE='https://api.ebay.com/oauth/api_scope '+ ' '.join('https://api.ebay.com/oauth/api_scope/'+x for x in ('sell.inventory','sell.listing','sell.listing.read','sell.account.readonly','sell.fulfillment','sell.analytics.readonly','sell.finances','sell.marketing.readonly','commerce.catalog.readonly','sell.stores.readonly','commerce.notification.subscription.readonly'))
+SCOPE='https://api.ebay.com/oauth/api_scope '+ ' '.join('https://api.ebay.com/oauth/api_scope/'+x for x in ('sell.inventory','sell.account.readonly','sell.fulfillment','sell.analytics.readonly','sell.finances','sell.marketing.readonly','commerce.catalog.readonly','sell.stores.readonly','commerce.notification.subscription.readonly'))
 # Windows DPAPI binds encrypted credentials to the current Windows user.
 from pathlib import Path
 import ctypes, hashlib
