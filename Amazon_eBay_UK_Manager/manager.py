@@ -179,14 +179,25 @@ API_PROBES={
     'marketing':('seller','/sell/marketing/v1/ad_campaign',{'limit':1}),
 }
 def probe_api(name):
+    import xml.etree.ElementTree as ET
     started=time.monotonic()
     try:
-        kind,path,params=API_PROBES[name]
-        if kind=='app':
-            call(path,params)
+        if name=='trading':
+            body=b'<?xml version="1.0" encoding="utf-8"?><GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents"><ActiveList><Include>true</Include><Pagination><EntriesPerPage>1</EntriesPerPage><PageNumber>1</PageNumber></Pagination></ActiveList></GetMyeBaySellingRequest>'
+            req=urllib.request.Request(BASE+'/ws/api.dll',data=body,headers={'X-EBAY-API-IAF-TOKEN':seller_oauth.access_token(),'X-EBAY-API-CALL-NAME':'GetMyeBaySelling','X-EBAY-API-SITEID':'3','X-EBAY-API-COMPATIBILITY-LEVEL':'1423','Content-Type':'text/xml'})
+            with urllib.request.urlopen(req,timeout=30) as res: root=ET.fromstring(res.read())
+            ns={'e':'urn:ebay:apis:eBLBaseComponents'}
+            ack=root.findtext('e:Ack',namespaces=ns)
+            if ack not in ('Success','Warning'):
+                codes=[x.text for x in root.findall('e:Errors/e:ErrorCode',ns)]
+                return {'status':'failed','detail':'Trading API response: '+str(ack)+'; codes: '+', '.join(codes)}
         else:
-            req=urllib.request.Request(BASE+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'Authorization':'Bearer '+seller_oauth.access_token(),'Accept':'application/json','X-EBAY-C-MARKETPLACE-ID':'EBAY_GB'})
-            with urllib.request.urlopen(req,timeout=30) as res: json.load(res)
+            kind,path,params=API_PROBES[name]
+            if kind=='app':
+                call(path,params)
+            else:
+                req=urllib.request.Request(BASE+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'Authorization':'Bearer '+seller_oauth.access_token(),'Accept':'application/json','X-EBAY-C-MARKETPLACE-ID':'EBAY_GB'})
+                with urllib.request.urlopen(req,timeout=30) as res: json.load(res)
         return {'status':'available','detail':'Read request successful','elapsed_ms':round((time.monotonic()-started)*1000)}
     except urllib.error.HTTPError as exc:
         detail='HTTP '+str(exc.code)
@@ -216,7 +227,7 @@ def access_probe(name):
     if request.headers.get('Origin') not in ('http://localhost:8001','http://127.0.0.1:8001'):
         response.status=403
         return json.dumps({'status':'access_denied','detail':'Local dashboard origin required'})
-    if name not in API_PROBES:
+    if name not in API_PROBES and name!='trading':
         response.status=400
         return json.dumps({'status':'failed','detail':'Unknown diagnostic'})
     return json.dumps(probe_api(name))
@@ -291,88 +302,161 @@ except Exception:
     print('Startup database backup failed; use manual backup in Settings.')
 
 
+# Read-only Trading API listing snapshot, separate from Inventory API items.
+with db_connect() as db:
+    db.execute('CREATE TABLE IF NOT EXISTS ebay_listing_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, updated TEXT NOT NULL)')
+listing_lock=threading.Lock()
+def trading_active_page(page):
+    import xml.etree.ElementTree as ET
+    ns={'e':'urn:ebay:apis:eBLBaseComponents'}
+    body=('<?xml version="1.0" encoding="utf-8"?><GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents"><ActiveList><Include>true</Include><Pagination><EntriesPerPage>100</EntriesPerPage><PageNumber>'+str(page)+'</PageNumber></Pagination></ActiveList></GetMyeBaySellingRequest>').encode()
+    req=urllib.request.Request(BASE+'/ws/api.dll',data=body,headers={'X-EBAY-API-IAF-TOKEN':seller_oauth.access_token(),'X-EBAY-API-CALL-NAME':'GetMyeBaySelling','X-EBAY-API-SITEID':'3','X-EBAY-API-COMPATIBILITY-LEVEL':'1423','Content-Type':'text/xml'})
+    with urllib.request.urlopen(req,timeout=60) as res: root=ET.fromstring(res.read())
+    if root.findtext('e:Ack',namespaces=ns) not in ('Success','Warning'):
+        raise ValueError('Trading API error: '+', '.join(x.text or '' for x in root.findall('e:Errors/e:ErrorCode',ns)))
+    active=root.find('e:ActiveList',ns)
+    if active is None: raise ValueError('Active listing response missing')
+    rows=[]
+    for item in active.findall('e:ItemArray/e:Item',ns):
+        def val(path): return item.findtext('/'.join('e:'+x for x in path.split('/')),namespaces=ns)
+        price=item.find('e:SellingStatus/e:CurrentPrice',ns)
+        rows.append({'id':val('ItemID'),'sku':val('SKU'),'title':val('Title'),'price':price.text if price is not None else None,'currency':price.get('currencyID') if price is not None else None,'quantity':val('QuantityAvailable'),'listed_quantity':val('Quantity'),'sold':val('SellingStatus/QuantitySold'),'status':val('SellingStatus/ListingStatus') or 'Active','site':val('Site'),'category':val('PrimaryCategory/CategoryID'),'url':val('ListingDetails/ViewItemURL'),'published_at':val('ListingDetails/StartTime'),'variations':item.find('e:Variations',ns) is not None})
+    pages=active.findtext('e:PaginationResult/e:TotalNumberOfPages',namespaces=ns)
+    if pages is None: raise ValueError('Pagination information missing')
+    return rows,int(pages)
+with db_connect() as db:
+    db.execute('CREATE TABLE IF NOT EXISTS listing_local (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+def listing_detail(item_id):
+    import xml.etree.ElementTree as ET
+    ns={'e':'urn:ebay:apis:eBLBaseComponents'}
+    body=('<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents"><ItemID>'+item_id+'</ItemID><IncludeItemSpecifics>true</IncludeItemSpecifics><DetailLevel>ReturnAll</DetailLevel></GetItemRequest>').encode()
+    req=urllib.request.Request(BASE+'/ws/api.dll',data=body,headers={'X-EBAY-API-IAF-TOKEN':seller_oauth.access_token(),'X-EBAY-API-CALL-NAME':'GetItem','X-EBAY-API-SITEID':'3','X-EBAY-API-COMPATIBILITY-LEVEL':'1423','Content-Type':'text/xml'})
+    with urllib.request.urlopen(req,timeout=45) as res: root=ET.fromstring(res.read())
+    item=root.find('e:Item',ns)
+    if root.findtext('e:Ack',namespaces=ns) not in ('Success','Warning') or item is None: raise ValueError('GetItem failed')
+    def val(path): return item.findtext('/'.join('e:'+x for x in path.split('/')),namespaces=ns)
+    return {'description':val('Description'),'title':val('Title'),'published_at':val('ListingDetails/StartTime'),'listing_type':val('ListingType'),'category':val('PrimaryCategory/CategoryID'),'site':val('Site'),'status':val('SellingStatus/ListingStatus'),'sold':val('SellingStatus/QuantitySold'),'specifics':{n.findtext('e:Name',namespaces=ns):[v.text for v in n.findall('e:Value',ns)] for n in item.findall('e:ItemSpecifics/e:NameValueList',ns) if n.findtext('e:Name',namespaces=ns)}}
+def revise_listing_description(item_id, description, previous):
+    import xml.etree.ElementTree as ET
+    current=listing_detail(item_id)
+    if current.get('status')!='Active' or current.get('listing_type')!='FixedPriceItem':
+        raise ValueError('Only active fixed price listings are supported here')
+    if current.get('description')!=previous:
+        raise ValueError('Live description changed; reopen editor before retrying')
+    ns='urn:ebay:apis:eBLBaseComponents'
+    root=ET.Element('ReviseFixedPriceItemRequest',xmlns=ns)
+    item=ET.SubElement(root,'Item')
+    ET.SubElement(item,'ItemID').text=item_id
+    ET.SubElement(item,'Description').text=description
+    req=urllib.request.Request(BASE+'/ws/api.dll',data=ET.tostring(root,encoding='utf-8',xml_declaration=True),headers={'X-EBAY-API-IAF-TOKEN':seller_oauth.access_token(),'X-EBAY-API-CALL-NAME':'ReviseFixedPriceItem','X-EBAY-API-SITEID':'3','X-EBAY-API-COMPATIBILITY-LEVEL':'1423','Content-Type':'text/xml'})
+    with urllib.request.urlopen(req,timeout=60) as res: result=ET.fromstring(res.read())
+    n={'e':ns}
+    if result.findtext('e:Ack',namespaces=n) not in ('Success','Warning'):
+        raise ValueError('eBay revision rejected: '+ '; '.join((e.findtext('e:ErrorCode',namespaces=n) or '')+' '+(e.findtext('e:LongMessage',namespaces=n) or '') for e in result.findall('e:Errors',n)))
+    try:
+        detail=listing_detail(item_id)
+    except Exception:
+        return {'accepted':True,'verified':False,'message':'eBay accepted revision but readback failed; reopen before retrying'}
+    return {'accepted':True,'verified':detail.get('description')==description,'detail':detail}
+# Modern API migration: read-only capability probe, not a production cutover.
+def modern_graphql(query, variables=None):
+    req=urllib.request.Request('https://graphqlapi.ebay.com/graphql',data=json.dumps({'query':query,'variables':variables or {}}).encode('utf-8'),headers={'Authorization':'Bearer '+seller_oauth.access_token(),'Content-Type':'application/json','Accept':'application/json','X-EBAY-C-MARKETPLACE-ID':'EBAY_GB'},method='POST')
+    try:
+        with urllib.request.urlopen(req,timeout=45) as res: payload=json.loads(res.read())
+    except urllib.error.HTTPError as exc:
+        detail=exc.read(16000).decode('utf-8',errors='replace')
+        raise ValueError('GraphQL HTTP '+str(exc.code)+': '+detail) from None
+    if payload.get('errors'):
+        raise ValueError('GraphQL probe rejected: '+json.dumps(payload['errors']))
+    if not isinstance(payload.get('data'),dict): raise ValueError('GraphQL response missing data')
+    return payload['data']
 
-# One-time REST conversion of existing active listings. No create/publish/withdraw calls.
-migration_lock=threading.Lock()
-@route('/inventory-migration/<action>',method='POST')
-def inventory_migration(action):
+def modern_listing_probe(item_id):
+    query = """query { sellerListings(input: {listings: [{listingId: %s}]}) {
+      __typename ... on ListingsSuccess { listings { __typename ... on ListingSuccess { __typename } } }
+    } }""" % json.dumps(item_id)
+    result=modern_graphql(query).get('sellerListings') or {}
+    entries=result.get('listings') or []
+    if result.get('__typename')!='ListingsSuccess' or len(entries)!=1 or entries[0].get('__typename')!='ListingSuccess':
+        raise ValueError('GraphQL listing response: '+json.dumps(result))
+    return {'verified':True,'listingId':item_id,'responseType':'ListingSuccess','idReadbackVerified':False,'readOnly':True}
+
+def modern_schema():
+    # Read-only discovery, no listing mutations. Inspect exact deployed input and output contracts.
+    query="""query { __schema {
+      queryType { name fields { name args { name type { kind name ofType { kind name ofType { kind name } } } } type { kind name } } }
+      mutationType { name fields { name args { name type { kind name ofType { kind name ofType { kind name } } } } type { kind name } } }
+      types { kind name possibleTypes { name } fields { name type { kind name ofType { kind name ofType { kind name } } } } inputFields { name type { kind name ofType { kind name ofType { kind name } } } } enumValues { name } }
+    } }"""
+    data=modern_graphql(query)
+    if not data.get('__schema'): raise ValueError('GraphQL schema discovery unavailable')
+    return data
+
+@route('/existing-listings/<action>',method='POST')
+def existing_listings(action):
     response.content_type='application/json'
     response.set_header('Cache-Control','no-store')
     if request.headers.get('Origin') not in ('http://localhost:8001','http://127.0.0.1:8001'):
-        response.status=403
-        return json.dumps({'error':'Local dashboard origin required'})
+        response.status=403; return json.dumps({'error':'Local dashboard origin required'})
     try:
-        p=request.json or {}
-        with db_connect() as db:
-            exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ebay_listing_snapshot'").fetchone()
-            row=db.execute('SELECT payload,updated FROM ebay_listing_snapshot WHERE id=1').fetchone() if exists else None
-        saved=json.loads(row[0]) if row else []
-        if action=='candidates':
-            return json.dumps({'ids':[{'id':str(x['id']),'sku':x.get('sku'),'title':x.get('title'),'site':x.get('site'),'variations':x.get('variations')} for x in saved if x.get('id')], 'updated':row[1] if row else None})
-        if action!='migrate' or p.get('confirmed') is not True:
-            raise ValueError('Explicit migration confirmation required')
-        ids=p.get('ids')
-        if not isinstance(ids,list) or not 1<=len(ids)<=5 or any(not isinstance(x,str) or not re.fullmatch(r'[0-9]{9,15}',x) for x in ids) or len(set(ids))!=len(ids):
-            raise ValueError('Select one to five distinct numeric listing IDs')
-        if not migration_lock.acquire(blocking=False):
-            raise ValueError('Migration already running')
+        if action=='modern_schema':
+            return json.dumps(modern_schema())
+        if action=='modern_probe':
+            p=json.load(request.body)
+            item_id=str(p.get('id',''))
+            if not re.fullmatch(r'[0-9]{9,15}',item_id): raise ValueError('Invalid listing ID')
+            return json.dumps(modern_listing_probe(item_id))
+        if action=='revise_description':
+            p=json.load(request.body)
+            item_id=str(p.get('id',''))
+            description=p.get('description')
+            if not re.fullmatch(r'[0-9]{9,15}',item_id) or p.get('confirmed') is not True or not isinstance(description,str) or not description.strip() or len(description)>500000 or not isinstance(p.get('previous'),str): raise ValueError('Invalid or unconfirmed description revision')
+            with db_connect() as db:
+                row=db.execute('SELECT payload FROM ebay_listing_snapshot WHERE id=1').fetchone()
+            if not row or not any(x.get('id')==item_id for x in json.loads(row[0])): raise ValueError('Listing must be imported first')
+            with listing_lock:
+                return json.dumps(revise_listing_description(item_id,description,p['previous']))
+        if action in ('local','detail'):
+            p=json.load(request.body)
+            item_id=str(p.get('id',''))
+            if not re.fullmatch(r'[0-9]{9,15}',item_id): raise ValueError('Invalid listing ID')
+            with db_connect() as db:
+                row=db.execute('SELECT payload FROM listing_local WHERE id=?',(item_id,)).fetchone()
+                data=json.loads(row[0]) if row else {}
+            if action=='detail': patch={'detail':listing_detail(item_id)}
+            else:
+                patch=p.get('patch',{})
+                if not isinstance(patch,dict) or not set(patch)<= {'asin','supplier','fees'}: raise ValueError('Invalid local fields')
+                if 'asin' in patch and patch['asin'] is not None and not re.fullmatch(r'[A-Z0-9]{10}',str(patch['asin'])): raise ValueError('Invalid ASIN')
+            with db_connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                row=db.execute('SELECT payload FROM listing_local WHERE id=?',(item_id,)).fetchone()
+                data=json.loads(row[0]) if row else {}
+                data.update(patch)
+                db.execute('INSERT OR REPLACE INTO listing_local VALUES (?,?)',(item_id,json.dumps(data)))
+            return json.dumps({'local':data})
+        if action=='load':
+            with db_connect() as db:
+                row=db.execute('SELECT payload,updated FROM ebay_listing_snapshot WHERE id=1').fetchone()
+                local={k:json.loads(v) for k,v in db.execute('SELECT id,payload FROM listing_local')}
+            return json.dumps({'rows':json.loads(row[0]) if row else [],'updated':row[1] if row else None,'local':local})
+        if action!='import': raise ValueError('Unknown listing action')
+        if not listing_lock.acquire(blocking=False): raise ValueError('Import already running')
         try:
-            # Fresh REST inventory scan prevents re-migrating already managed listings.
-            known={}
-            offset=0
-            while True:
-                page=seller_operations.api('GET','/inventory/v1/inventory_item',params={'limit':50,'offset':offset})
-                items=page.get('inventoryItems',[])
-                for item in items:
-                    pos=0
-                    while True:
-                        try:
-                            offers=seller_operations.api('GET','/inventory/v1/offer',params={'sku':item['sku'],'limit':50,'offset':pos})
-                        except urllib.error.HTTPError as exc:
-                            if exc.code==404: break
-                            raise
-                        batch=offers.get('offers',[])
-                        for offer in batch:
-                            lid=str((offer.get('listing') or {}).get('listingId') or '')
-                            if lid in ids:
-                                known.setdefault(lid,[]).append(offer)
-                        pos+=len(batch)
-                        if not batch or (not offers.get('next') and pos>=offers.get('total',0)): break
-                offset+=len(items)
-                if not items or (not page.get('next') and offset>=page.get('total',0)): break
-            results=[{'id':lid,'status':'already_managed','offers':known[lid]} for lid in ids if lid in known]
-            pending=[lid for lid in ids if lid not in known]
-            if pending:
-                raw=seller_operations.api('POST','/inventory/v1/bulk_migrate_listing',{'requests':[{'listingId':lid} for lid in pending]})
-                for lid in pending:
-                    matches=[v for v in raw.get('responses',[]) if str(v.get('listingId',''))==lid]
-                    if len(matches)!=1:
-                        results.append({'id':lid,'status':'uncertain','message':'No unique response for listing ID; refresh inventory before retrying','raw':raw})
-                        continue
-                    result=matches[0]
-                    entry={'id':lid,'status':'rejected','response':result}
-                    if 200<=int(result.get('statusCode',0))<300:
-                        entry['status']='accepted_unverified'
-                        try:
-                            pairs=result.get('inventoryItems',[])
-                            verified=[]
-                            for pair in pairs:
-                                offer=seller_operations.api('GET','/inventory/v1/offer/'+seller_operations.ident(pair['offerId']))
-                                item=seller_operations.api('GET','/inventory/v1/inventory_item/'+seller_operations.ident(pair['sku']))
-                                if str((offer.get('listing') or {}).get('listingId'))!=lid or offer.get('status')!='PUBLISHED' or offer.get('marketplaceId')!='EBAY_GB' or offer.get('sku')!=pair['sku'] or item.get('sku')!=pair['sku']:
-                                    raise ValueError('Readback did not match UK published listing')
-                                verified.append({'offer':offer,'item':item})
-                            if not verified: raise ValueError('No inventory pairs returned')
-                            entry.update(status='verified',verified=verified)
-                        except Exception as exc:
-                            entry['message']='Migration accepted; readback incomplete: '+str(exc)
-                    results.append(entry)
-            return json.dumps({'results':results})
-        finally:
-            migration_lock.release()
+            rows,pages=trading_active_page(1)
+            if pages>500: raise ValueError('Import exceeds 500 page safety limit')
+            for page in range(2,pages+1):
+                more,total=trading_active_page(page)
+                if total!=pages: raise ValueError('Listing count changed during import; retry')
+                rows.extend(more)
+            if any(not x['id'] for x in rows) or len({x['id'] for x in rows})!=len(rows): raise ValueError('Incomplete or duplicate listing IDs; retry')
+            now=datetime.now(timezone.utc).isoformat()
+            with db_connect() as db: db.execute('INSERT OR REPLACE INTO ebay_listing_snapshot VALUES (1,?,?)',(json.dumps(rows),now))
+            return json.dumps({'rows':rows,'updated':now})
+        finally: listing_lock.release()
     except Exception as exc:
         response.status=400
-        return json.dumps({'error':str(exc)+'; if a migration request was submitted, refresh inventory before retrying'})
+        return json.dumps({'error':str(exc) if isinstance(exc,(ValueError,sqlite3.Error,urllib.error.HTTPError)) else 'Listing import failed: '+type(exc).__name__})
 
 if __name__=='__main__':
     server=wsgi.Server(('127.0.0.1',8001),default_app(),numthreads=8)
