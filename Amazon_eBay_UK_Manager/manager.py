@@ -291,46 +291,6 @@ except Exception:
     print('Startup database backup failed; use manual backup in Settings.')
 
 
-# Historical listing snapshot retained for local supplier monitoring.
-with db_connect() as db:
-    db.execute('CREATE TABLE IF NOT EXISTS ebay_listing_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, updated TEXT NOT NULL)')
-listing_lock=threading.Lock()
-with db_connect() as db:
-    db.execute('CREATE TABLE IF NOT EXISTS listing_local (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
-@route('/existing-listings/<action>',method='POST')
-def existing_listings(action):
-    response.content_type='application/json'
-    response.set_header('Cache-Control','no-store')
-    if request.headers.get('Origin') not in ('http://localhost:8001','http://127.0.0.1:8001'):
-        response.status=403; return json.dumps({'error':'Local dashboard origin required'})
-    try:
-        if action=='local':
-            p=json.load(request.body)
-            item_id=str(p.get('id',''))
-            if not re.fullmatch(r'[0-9]{9,15}',item_id): raise ValueError('Invalid listing ID')
-            with db_connect() as db:
-                row=db.execute('SELECT payload FROM listing_local WHERE id=?',(item_id,)).fetchone()
-                data=json.loads(row[0]) if row else {}
-            patch=p.get('patch',{})
-            if not isinstance(patch,dict) or not set(patch)<= {'asin','supplier','fees'}: raise ValueError('Invalid local fields')
-            if 'asin' in patch and patch['asin'] is not None and not re.fullmatch(r'[A-Z0-9]{10}',str(patch['asin'])): raise ValueError('Invalid ASIN')
-            with db_connect() as db:
-                db.execute('BEGIN IMMEDIATE')
-                row=db.execute('SELECT payload FROM listing_local WHERE id=?',(item_id,)).fetchone()
-                data=json.loads(row[0]) if row else {}
-                data.update(patch)
-                db.execute('INSERT OR REPLACE INTO listing_local VALUES (?,?)',(item_id,json.dumps(data)))
-            return json.dumps({'local':data})
-        if action=='load':
-            with db_connect() as db:
-                row=db.execute('SELECT payload,updated FROM ebay_listing_snapshot WHERE id=1').fetchone()
-                local={k:json.loads(v) for k,v in db.execute('SELECT id,payload FROM listing_local')}
-            return json.dumps({'rows':json.loads(row[0]) if row else [],'updated':row[1] if row else None,'local':local})
-        raise ValueError('Live legacy listing operations are no longer supported; use eBay Seller Hub')
-    except Exception as exc:
-        response.status=400
-        return json.dumps({'error':str(exc) if isinstance(exc,(ValueError,sqlite3.Error,urllib.error.HTTPError)) else 'Listing import failed: '+type(exc).__name__})
-
 if __name__=='__main__':
     server=wsgi.Server(('127.0.0.1',8001),default_app(),numthreads=8)
     threading.Timer(2,lambda:webbrowser.open('http://127.0.0.1:8001/manager')).start()
