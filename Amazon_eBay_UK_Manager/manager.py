@@ -363,7 +363,7 @@ def modern_listing_probe(item_id):
     query = """query ModernListingProbe($id: String!) {
       sellerListings(input: {listings: [{listingId: $id}]}) {
         __typename
-        ... on ListingsSuccess { listings { listingId } }
+        ... on ListingsSuccess { listings { __typename } }
       }
     }"""
     # Use a JSON-escaped literal to avoid assuming the schema's identifier scalar.
@@ -379,9 +379,9 @@ def modern_listing_probe(item_id):
     result=(payload.get('data') or {}).get('sellerListings') or {}
     if result.get('__typename')!='ListingsSuccess':
         raise ValueError('GraphQL listing result: '+str(result.get('__typename')))
-    ids=[str(x.get('listingId')) for x in result.get('listings',[])]
-    if ids!=[item_id]: raise ValueError('Requested listing not verified by modern API')
-    return {'verified':True,'listingId':item_id,'operation':'sellerListings','readOnly':True}
+    entries=result.get('listings') or []
+    if len(entries)!=1: raise ValueError('Expected one listing result; received '+str(len(entries)))
+    raise ValueError('GraphQL connection accepted. Listing response type: '+str(entries[0].get('__typename'))+'; send this type to continue schema verification.')
 
 @route('/existing-listings/<action>',method='POST')
 def existing_listings(action):
