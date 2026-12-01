@@ -368,8 +368,12 @@ def modern_listing_probe(item_id):
     }"""
     # Use a JSON-escaped literal to avoid assuming the schema's identifier scalar.
     query = query.replace('($id: String!)', '').replace('$id', json.dumps(item_id))
-    req=urllib.request.Request('https://graphqlapi.ebay.com/graphql',data=json.dumps({'query':query}).encode('utf-8'),headers={'Authorization':'Bearer '+seller_oauth.access_token(),'Content-Type':'application/json','Accept':'application/json'},method='POST')
-    with urllib.request.urlopen(req,timeout=45) as res: payload=json.loads(res.read())
+    req=urllib.request.Request('https://graphqlapi.ebay.com/graphql',data=json.dumps({'query':query}).encode('utf-8'),headers={'Authorization':'Bearer '+seller_oauth.access_token(),'Content-Type':'application/json','Accept':'application/json','X-EBAY-C-MARKETPLACE-ID':'EBAY_GB'},method='POST')
+    try:
+        with urllib.request.urlopen(req,timeout=45) as res: payload=json.loads(res.read())
+    except urllib.error.HTTPError as exc:
+        detail=exc.read(16000).decode('utf-8',errors='replace')
+        raise ValueError('GraphQL HTTP '+str(exc.code)+': '+detail) from None
     if payload.get('errors'):
         raise ValueError('GraphQL probe rejected: '+json.dumps(payload['errors']))
     result=(payload.get('data') or {}).get('sellerListings') or {}
