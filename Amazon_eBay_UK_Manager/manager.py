@@ -358,6 +358,27 @@ def revise_listing_description(item_id, description, previous):
     except Exception:
         return {'accepted':True,'verified':False,'message':'eBay accepted revision but readback failed; reopen before retrying'}
     return {'accepted':True,'verified':detail.get('description')==description,'detail':detail}
+# Modern API migration: read-only capability probe, not a production cutover.
+def modern_listing_probe(item_id):
+    query = """query ModernListingProbe($id: String!) {
+      sellerListings(input: {listings: [{listingId: $id}]}) {
+        __typename
+        ... on ListingsSuccess { listings { listingId } }
+      }
+    }"""
+    # Use a JSON-escaped literal to avoid assuming the schema's identifier scalar.
+    query = query.replace('($id: String!)', '').replace('$id', json.dumps(item_id))
+    req=urllib.request.Request('https://graphqlapi.ebay.com/graphql',data=json.dumps({'query':query}).encode('utf-8'),headers={'Authorization':'Bearer '+seller_oauth.access_token(),'Content-Type':'application/json','Accept':'application/json'},method='POST')
+    with urllib.request.urlopen(req,timeout=45) as res: payload=json.loads(res.read())
+    if payload.get('errors'):
+        raise ValueError('GraphQL probe rejected: '+json.dumps(payload['errors']))
+    result=(payload.get('data') or {}).get('sellerListings') or {}
+    if result.get('__typename')!='ListingsSuccess':
+        raise ValueError('GraphQL listing result: '+str(result.get('__typename')))
+    ids=[str(x.get('listingId')) for x in result.get('listings',[])]
+    if ids!=[item_id]: raise ValueError('Requested listing not verified by modern API')
+    return {'verified':True,'listingId':item_id,'operation':'sellerListings','readOnly':True}
+
 @route('/existing-listings/<action>',method='POST')
 def existing_listings(action):
     response.content_type='application/json'
@@ -365,6 +386,11 @@ def existing_listings(action):
     if request.headers.get('Origin') not in ('http://localhost:8001','http://127.0.0.1:8001'):
         response.status=403; return json.dumps({'error':'Local dashboard origin required'})
     try:
+        if action=='modern_probe':
+            p=json.load(request.body)
+            item_id=str(p.get('id',''))
+            if not re.fullmatch(r'[0-9]{9,15}',item_id): raise ValueError('Invalid listing ID')
+            return json.dumps(modern_listing_probe(item_id))
         if action=='revise_description':
             p=json.load(request.body)
             item_id=str(p.get('id',''))
